@@ -981,6 +981,19 @@ void update_state_aware_variables(struct queue_entry *q, u8 dry_run)
 }
 
 /* Send (mutated) messages in order to the server under test */
+
+/* thesis counter patch (14 Dec 2026): send counters only, no behaviour change */
+u64 net_sends_total = 0, bytes_sent_total = 0, mqtt_frames_sent = 0;
+static u64 count_mqtt_frames(const unsigned char *b, long len) {
+  long i = 0; u64 c = 0;
+  while (i < len) {
+    long j = i + 1, rl = 0, mul = 1; int k;
+    for (k = 0; k < 4 && j < len; k++) { unsigned char d = b[j++]; rl += (d & 127) * mul; mul *= 128; if (!(d & 128)) break; }
+    c++; i = j + rl;
+  }
+  return c;
+}
+
 int send_over_network()
 {
   int n;
@@ -1067,6 +1080,7 @@ int send_over_network()
   for (it = kl_begin(kl_messages); it != kl_end(kl_messages); it = kl_next(it)) {
     n = net_send(sockfd, timeout, kl_val(it)->mdata, kl_val(it)->msize);
     messages_sent++;
+    net_sends_total++; if (n > 0) { bytes_sent_total += n; mqtt_frames_sent += count_mqtt_frames((unsigned char *)kl_val(it)->mdata, n); } /* thesis counter patch */
 
     //Allocate memory to store new accumulated response buffer size
     response_bytes = (u32 *) ck_realloc(response_bytes, messages_sent * sizeof(u32));
@@ -4345,6 +4359,10 @@ static void write_stats_file(double bitmap_cvg, double stability, double eps) {
     fprintf(f, "peak_rss_mb       : %zu\n", usage.ru_maxrss >> 10);
 #endif /* ^__APPLE__ */
   }
+
+  fprintf(f, "net_sends_total   : %llu\n"
+             "bytes_sent_total  : %llu\n"
+             "mqtt_frames_sent  : %llu\n", net_sends_total, bytes_sent_total, mqtt_frames_sent); /* thesis counter patch */
 
   fclose(f);
 
