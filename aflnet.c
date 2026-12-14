@@ -991,61 +991,93 @@ region_t* extract_requests_ftp(unsigned char* buf, unsigned int buf_size, unsign
   return regions;
 }
 
+/* MQTT fixed header: 1 type/flags byte, then a "remaining length" of 1-4 bytes,
+ * 7 bits per byte (MQTT 3.1.1 s2.2.3, MQTT 5 s1.5.5). Returns the number of
+ * length bytes, or 0 if the field is truncated or longer than 4 bytes. */
+static unsigned int mqtt_decode_remaining_length(const unsigned char* buf, unsigned int avail, unsigned int* value)
+{
+  unsigned int multiplier = 1, v = 0, i;
+  for (i = 0; i < 4 && i < avail; i++) {
+    v += (buf[i] & 0x7F) * multiplier;
+    if (!(buf[i] & 0x80)) { *value = v; return i + 1; }
+    multiplier *= 128;
+  }
+  return 0;
+}
+
+/* One region per MQTT control packet. A broken header makes the rest of the
+ * buffer a single region; a length past the end is clamped to the buffer. */
 region_t* extract_requests_mqtt(unsigned char* buf, unsigned int buf_size, unsigned int* region_count_ref)
 {
-  char *mem;
-  unsigned int mem_count = 0;
-  unsigned int mem_size = 1024;
-  unsigned int region_count = 0;
-  unsigned int cur_start = 0;
-  unsigned int cur_end = 0;
+  unsigned int region_count = 0, cur = 0;
   region_t *regions = NULL;
-  mem=(char *)ck_alloc(mem_size);
-  while(cur_start < buf_size)
-  {
-		if ((buf_size - cur_start) == 1) {
-			region_count++;
-			regions = (region_t *)ck_realloc(regions, region_count * sizeof(region_t));
-			regions[region_count - 1].start_byte = cur_start;
-			regions[region_count - 1].end_byte = buf_size - 1;
-			regions[region_count - 1].state_sequence = NULL;
-			regions[region_count - 1].state_count = 0;	
-			break;	
-		}
-    // Read the packet header
-    memcpy(&mem[mem_count], buf + cur_start, 2);
-    cur_start = cur_start + 2;
-    // Check the packet length and update current_end
-    // mem[0] is Message Type. mem[1] is Msg Len.
-    if(mem[1] >= 0) 
-      cur_end = cur_start + mem[1] - 1;
-    else
-      cur_end = buf_size;
-    // Create a region for every request
-		region_count++;
-		regions = (region_t *)ck_realloc(regions, region_count * sizeof(region_t));
-		regions[region_count - 1].start_byte = cur_start - 2;
-		regions[region_count - 1].end_byte = cur_end;
-		regions[region_count - 1].state_sequence = NULL;
-		regions[region_count - 1].state_count = 0;
-    // Update the indices
-    mem_count = 0;
-    cur_start = cur_end + 1;
-    cur_end = cur_start;
+
+  while (cur < buf_size) {
+    unsigned int len = 0, hdr = 0, end;
+    if (cur + 1 < buf_size)
+      hdr = mqtt_decode_remaining_length(buf + cur + 1, buf_size - cur - 1, &len);
+    if (hdr == 0) {
+      end = buf_size - 1;
+    } else {
+      unsigned long long last = (unsigned long long)cur + hdr + len;
+      end = (last >= buf_size) ? buf_size - 1 : (unsigned int)last;
+    }
+    region_count++;
+    regions = (region_t *)ck_realloc(regions, region_count * sizeof(region_t));
+    regions[region_count - 1].start_byte = cur;
+    regions[region_count - 1].end_byte = end;
+    regions[region_count - 1].state_sequence = NULL;
+    regions[region_count - 1].state_count = 0;
+    cur = end + 1;
   }
-  if(mem) ck_free(mem);
-  //in case region_count equals zero, it means that the structure of the buffer is broken
-  //hence we create one region for the whole buffer
-	if ((region_count == 0) && (buf_size > 0)) {
-		regions = (region_t *)ck_realloc(regions, sizeof(region_t));
-		regions[0].start_byte = 0;
-		regions[0].end_byte = buf_size - 1;
-		regions[0].state_sequence = NULL;
-		regions[0].state_count = 0;
-		region_count = 1;
-	}
-	*region_count_ref = region_count;
-	return regions;
+
+  *region_count_ref = region_count;
+  return regions;
+}
+
+/* One state per broker packet: (packet type << 8) | result code, so that e.g.
+ * an accepted and a refused CONNACK are different states.
+ *   CONNACK              return code (3.1.1) / reason code (5)
+ *   PUBLISH              QoS bits
+ *   PUBACK..PUBCOMP      reason code (5 only; 0 for 3.1.1)
+ *   SUBACK / UNSUBACK    last code in the payload (same offset in 3.1.1 and 5)
+ *   DISCONNECT / AUTH    reason code (5 only) */
+unsigned int* extract_response_codes_mqtt(unsigned char* buf, unsigned int buf_size, unsigned int* state_count_ref)
+{
+  unsigned int cur = 0, state_count = 1;
+  unsigned int *state_sequence = (unsigned int *)ck_alloc(sizeof(unsigned int));
+  state_sequence[0] = 0;
+
+  while (cur + 1 < buf_size) {
+    unsigned int len = 0, hdr, body, code = 0;
+    unsigned char type = buf[cur] >> 4;
+
+    hdr = mqtt_decode_remaining_length(buf + cur + 1, buf_size - cur - 1, &len);
+    if (hdr == 0) break;
+    body = cur + 1 + hdr;
+    if (body > buf_size) body = buf_size;
+    if (len > buf_size - body) len = buf_size - body;
+
+    switch (type) {
+      case 2:  if (len >= 2) code = buf[body + 1]; break;
+      case 3:  code = buf[cur] & 0x06; break;
+      case 4: case 5: case 6: case 7:
+               if (len >= 3) code = buf[body + 2]; break;
+      case 9: case 11:
+               if (len >= 3) code = buf[body + len - 1]; break;
+      case 14: case 15:
+               if (len >= 1) code = buf[body]; break;
+      default: break;
+    }
+
+    state_count++;
+    state_sequence = (unsigned int *)ck_realloc(state_sequence, state_count * sizeof(unsigned int));
+    state_sequence[state_count - 1] = get_mapped_message_code(((unsigned int)type << 8) | code);
+    cur = body + len;
+  }
+
+  *state_count_ref = state_count;
+  return state_sequence;
 }
 
 region_t* extract_requests_sip(unsigned char* buf, unsigned int buf_size, unsigned int* region_count_ref)
@@ -2162,70 +2194,6 @@ unsigned int* extract_response_codes_ftp(unsigned char* buf, unsigned int buf_si
   return state_sequence;
 }
 
-unsigned int* extract_response_codes_mqtt(unsigned char* buf, unsigned int buf_size, unsigned int* state_count_ref)
-{
-  unsigned char *mem;
-	unsigned int byte_count = 0;
-	unsigned int mem_count = 0;
-	unsigned int mem_size = 1024;
-	unsigned int *state_sequence = NULL;
-	unsigned int state_count = 0;
-  // Packet headers for MQTT broker responses
-	char start1[1]={0x20}; // Connect Ack
-	char start2[1]={0x40}; // Publish Ack
-  char start3[1]={0x50}; // Publish Receive
-  char start4[1]={0x62}; // Publish Release
-  char start5[1]={0x70}; // Publish complete
-	char start6[1]={0x90}; // Subscribe Ack
-  char start7[1]={0xB0}; // Unsubscribe Ack
-  char start8[1]={0xD0}; // Ping Response
-  char start9[1]={0xE0}; // Disconnect
-  char start10[1]={0xF0}; // Auth
-	mem=(unsigned char *)ck_alloc(mem_size);
-	// Initial state of the response state machine
-	state_count++;
-	state_sequence = (unsigned int *)ck_realloc(state_sequence, state_count * sizeof(unsigned int));
-	state_sequence[state_count - 1] = 0;
-  while(byte_count < buf_size)
-  {
-    // Copy the packet header to get the message type(mem[0])
-		memcpy(&mem[mem_count++], buf + byte_count++, 1);
-		memcpy(&mem[mem_count], buf + byte_count++, 1);
-    // printf("[fuzz]mem[0] is %02x\n",mem[0]);
-    // printf("[fuzz]mem[1] is %02x\n",mem[1]);
-    // Determine whether it's a response packet
-    if ((mem_count > 0) && ((memcmp(&mem[0], start1, 1) == 0) || (memcmp(&mem[0], start2, 1) == 0) || (memcmp(&mem[0], start3, 1) == 0) || (memcmp(&mem[0], start4, 1) == 0) || (memcmp(&mem[0], start5, 1) == 0) || (memcmp(&mem[0], start6, 1) == 0) || (memcmp(&mem[0], start7, 1) == 0) || (memcmp(&mem[0], start8, 1) == 0) || (memcmp(&mem[0], start9, 1) == 0) || (memcmp(&mem[0], start10, 1) == 0)))
-    {
-      // Get the response code(message type) from the packet
-      unsigned char message_code = (unsigned char)mem[0];
-      // printf("[fuzz]message_code is %02x\n",message_code);
-			if (message_code == 0) break;
-
-      message_code = get_mapped_message_code(message_code);
-
-      // Create a new state 
-			state_count++;
-			state_sequence = (unsigned int *)ck_realloc(state_sequence, state_count * sizeof(unsigned int));
-			state_sequence[state_count - 1] = message_code;
-			mem_count = 0;
-      // yk
-			byte_count = byte_count + mem[1];
-    }
-    else
-    {
-      mem_count++;
-      if(mem_count == mem_size)
-      {
-        //enlarge the mem buffer
-        mem_size = mem_size * 2;
-        mem=(char *)ck_realloc(mem, mem_size); 
-      }
-    }
-  }
-	if (mem) ck_free(mem);
-	*state_count_ref = state_count;
-	return state_sequence;
-}
 
 unsigned int* extract_response_codes_sip(unsigned char* buf, unsigned int buf_size, unsigned int* state_count_ref)
 {
