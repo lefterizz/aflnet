@@ -59,6 +59,10 @@ int main(int argc, char* argv[])
   else if (!strcmp(argv[2], "SNTP")) extract_response_codes = &extract_response_codes_SNTP;  
 else {fprintf(stderr, "[AFLNet-replay] Protocol %s has not been supported yet!\n", argv[2]); exit(1);}
 
+  /* MQTT response parsing maps message codes through message_code_map;
+     afl-fuzz initializes it, the standalone replay tool must too. */
+  init_message_code_map();
+
   portno = atoi(argv[3]);
 
   if (argc > 4) {
@@ -158,6 +162,7 @@ else {fprintf(stderr, "[AFLNet-replay] Protocol %s has not been supported yet!\n
   ck_free(state_sequence);
   if (buf) ck_free(buf);
   ck_free(response_buf);
+  destroy_message_code_map();
 
   return 0;
 }
