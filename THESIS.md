@@ -1,5 +1,10 @@
 # AFLNet as used in the thesis (Part A baseline)
 
+> **SUPERSEDED (15 Dec 2026): not used in the thesis.** This branch holds an earlier variant that also changed what
+> a state is (reply type plus reason code). That was rejected for the baseline. The thesis baseline is branch
+> `thesis-partA-v1`, tag `partA-campaign-v1` (commit `35a4c98`). Kept only as a record of what was tried. The
+> statements below describe this old variant, not the thesis code.
+
 This branch (`thesis-partA`) is upstream AFLNet at commit
 `96032f86d0005dfeeb41ea7b31103f1d1ff8f168` ("AFLNet extension (#141)", upstream
 `master` on 3 Dec 2026), plus the commits listed below, one per change. The thesis
